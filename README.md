@@ -48,11 +48,28 @@ Outside the game, `local Lzma = dofile("LZMA.lua")`.
   parser) or 0 (the fast parser), `endMark` true for an end marker. `yield` is optional: it is
   called after every 16 positions, so an addon can yield a coroutine from it and spread a long
   encode over frames.
+- `Lzma.encodeFast(data, props, yield)` returns a raw LZMA1 stream of `data` in much less time
+  than `Lzma.encode`, and the stream is a little longer. `props` is `{ lc, depth, nice }`: `lc` 0
+  to 8 (default 3), `depth` the most earlier places that it tries for a match at one position
+  (default 32), `nice` the match length that ends a search (8 to 256, default 128). `lp` and `pb`
+  are always 0, so decode it with `{ lc = lc, lp = 0, pb = 0 }`. It is not a port of the SDK and
+  its stream is not the SDK's, but each LZMA1 decoder reads it. `yield` is as above.
 - `Lzma.VERSION` is the version of the library.
 
 The stream carries no properties and no size: store `lc`, `lp`, `pb` and the size next to it.
 The equal call of the SDK is `LzmaEncode` with the same properties, `btMode` 1, `numHashBytes` 4
 and one thread.
+
+## Speed
+
+One example, with Lua 5.1.5 (`gcc -O2`) on a 2.1 GHz Xeon: 351,543 bytes of JSON.
+
+| Encoder | Bytes | Seconds |
+|---|---|---|
+| `Lzma.encode`, `fb` 64, `mc` 48, `algo` 1 (level 9 of the SDK) | 23,439 | 2.49 |
+| `Lzma.encodeFast`, `depth` 128, `nice` 256 | 24,237 | 0.16 |
+| `Lzma.encodeFast`, `depth` 32, `nice` 128 (the default) | 25,292 | 0.13 |
+| `Lzma.encodeFast`, `depth` 8, `nice` 64 | 27,489 | 0.12 |
 
 ## Tests
 

@@ -160,6 +160,68 @@ do
             and not pcall(Lzma.encode, "x", { dict = 2 ^ 26 }))
 end
 
+-- ---------------------------------------------------------------- the fast encoder
+do
+    local n, wrong = 0, {}
+    local function try(name, input, props)
+        n = n + 1
+        local ok, got = pcall(Lzma.encodeFast, input, props)
+        local ok2, back = pcall(Lzma.decode, ok and got or "", { lc = props.lc, lp = 0, pb = 0 }, #input)
+        if not (ok and ok2 and back == input) then wrong[#wrong + 1] = name .. ": " .. tostring(ok and back or got):sub(1, 60) end
+    end
+    for name, s in pairs(sources) do
+        for _, props in ipairs({ { lc = 3 }, { lc = 0, depth = 1, nice = 8 }, { lc = 8, depth = 200, nice = 256 } }) do
+            try(name, s.bytes, props)
+        end
+    end
+    check("encodeFast: Lzma.decode reads the stream of each source back, with three sets of properties",
+        n >= 75 and #wrong == 0, n .. "; " .. table.concat(wrong, ", "))
+
+    -- Short data, long runs, few letters (many matches at the last 4 distances), and bytes 0 and 255.
+    n, wrong = 0, {}
+    local seed = 7
+    local function random(k)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        return math.floor(seed / 65536) % k
+    end
+    for size = 0, 40 do
+        for letters = 1, 3 do
+            local t = {}
+            for i = 1, size do t[i] = string.char(97 + random(letters)) end
+            try("short " .. size, table.concat(t), { lc = 3 })
+        end
+    end
+    for run = 1, 60 do
+        local t, len = {}, 0
+        while len < 3000 do
+            local kind, piece = random(4), nil
+            if kind == 0 then piece = string.char(random(2) * 255):rep(1 + random(600))
+            elseif kind == 1 and len > 0 then
+                local all = table.concat(t)
+                local from = 1 + random(#all)
+                piece = all:sub(from, from + random(300))
+            else
+                local x = {}
+                for i = 1, 1 + random(12) do x[i] = string.char(random(256)) end
+                piece = table.concat(x)
+            end
+            t[#t + 1] = piece
+            len = len + #piece
+        end
+        try("mixed " .. run, table.concat(t), { lc = run % 9, depth = 1 + run % 40, nice = 8 + run })
+    end
+    check("encodeFast: short data, long runs and mixed data come back", n == 183 and #wrong == 0,
+        n .. "; " .. table.concat(wrong, ", "))
+
+    local calls = 0
+    local got = Lzma.encodeFast(text, { lc = 3 }, function() calls = calls + 1 end)
+    check("encodeFast: it calls the yield hook, and the hook does not change the stream",
+        calls > 10 and got == Lzma.encodeFast(text, { lc = 3 }), calls)
+    check("encodeFast: it refuses bad properties", not pcall(Lzma.encodeFast, "x", { lc = 9 })
+        and not pcall(Lzma.encodeFast, "x", { pb = 2 }) and not pcall(Lzma.encodeFast, "x", { nice = 257 })
+        and not pcall(Lzma.encodeFast, "x", { depth = 0 }))
+end
+
 -- ---------------------------------------------------------------- the loading
 -- In an addon the file is loaded with the addon's name and namespace: it puts the module in the
 -- namespace as ns.Lzma and makes no global name.
