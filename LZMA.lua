@@ -2,7 +2,8 @@
 LZMA.lua: LZMA1 in plain Lua 5.1, for World of Warcraft addons (no bit library, no C). A port to
 Lua of the LZMA SDK by Igor Pavlov (https://www.7-zip.org/sdk.html), which is in the public
 domain: the decoder of LzmaSpec.cpp, and the encoder of LzmaEnc.c with the BT4 match finder of
-LzFind.c (SDK 24.09). The encoder gives the same stream as the SDK's LzmaEncode to the byte.
+LzFind.c (SDK 24.09). The encoder gives the same stream as the SDK's LzmaEncode to the byte. A
+second encoder, Lzma.encodeFast, is not a port: it is written for the speed of Lua.
 README.md has the credit, the use and the tests.
 
 How to load it:
@@ -10,6 +11,8 @@ How to load it:
     ns.Lzma (the second value of ...). It makes no global name.
   - outside the game: local Lzma = dofile("LZMA.lua") (the file returns the module).
 
+  Lzma.encode(data, props, yield)      the SDK's stream (see "the encoder")
+  Lzma.encodeFast(data, props, yield)  a stream in much less time, not the SDK's (see "the fast encoder")
   Lzma.decode(data, props, size)   the decoded string; error (a short text) where data is not
                                    a valid stream
     data   the raw LZMA1 stream (5 bytes of range coder start, then the coded bits)
@@ -24,7 +27,7 @@ Numbers are doubles: the range coder uses floor and multiplication on values bel
 
 local _, ns = ...
 local Lzma = {}
-Lzma.VERSION = "1.0.0"
+Lzma.VERSION = "1.1.0"
 if type(ns) == "table" then ns.Lzma = Lzma end
 
 local byte, char, concat, floor = string.byte, string.char, table.concat, math.floor
@@ -1672,6 +1675,469 @@ function Lzma.encode(data, props, yield)
     end
     for _ = 1, 5 do shiftLow() end
 
+    local parts = {}
+    for k = 1, nOut, 4096 do
+        parts[#parts + 1] = char(unpack(out, k, math.min(nOut, k + 4095)))
+        yield()
+    end
+    return concat(parts)
+end
+
+-- ---------------------------------------------------------------- the fast encoder
+--[[
+Lzma.encodeFast(data, props, yield)   a raw LZMA1 stream of the string data (no header), made in
+                                      much less time than Lzma.encode, and a little longer
+    props  { lc = 0..8, depth = the most earlier places tried for a match at one position (default
+           32), nice = the length that ends a search (8..256, default 128) }. lp and pb are 0:
+           decode it with { lc = lc, lp = 0, pb = 0 }.
+    yield  optional: called often, as in Lzma.encode
+
+It is not a port: the stream is a valid LZMA1 stream, and not the stream of the SDK. It is written for
+the costs of Lua 5.1, where a table read, a function call and an upvalue cost more than arithmetic:
+
+  - K[p] is the 4 bytes from position p as one number, so one comparison compares 4 bytes.
+  - One pass over the data makes K and the chains prev[p] (the last place before p with the same
+    hash of 4 bytes). The search only follows the chain: it inserts nothing and has no binary tree.
+  - The parser looks one position ahead (as the SDK's fast parser), and has no prices.
+  - The parser writes a list of the symbols, and a second loop writes the stream. Each loop has its
+    values in locals. The bits of a symbol go into a list first, so the range coder is there once.
+  - A carry goes into the bytes that are written already, so there is no cache byte.
+--]]
+
+local HASH = 65521 -- (the largest prime below 2^16)
+local UP, DOWN, SLOT -- the next probability after a bit 0 and a bit 1; the slot of a distance below 2^14
+
+local function makeFastTables()
+    local up, down = {}, {}
+    for v = 0, 2047 do
+        up[v] = v + floor((2048 - v) / 32)
+        down[v] = v - floor(v / 32)
+    end
+    local slots = { [0] = 0, 1, 2, 3 }
+    local at = 4
+    for slot = 4, 27 do
+        for _ = 1, 2 ^ (floor(slot / 2) - 1) do
+            slots[at] = slot
+            at = at + 1
+        end
+    end
+    UP, DOWN, SLOT = up, down, slots
+end
+
+-- The words and the chains of data: K[p], and prev[p] (0: no earlier place).
+local function wordsOf(data, yield)
+    local K, prev = {}, {}
+    local size = #data
+    local last = zeros(HASH, 0, yield)
+    local text = data .. ("\0"):rep(11)
+    local a, b, c = byte(text, 1, 3)
+    local k, h = (a * 256 + b) * 256 + c, nil -- the 3 bytes before the next one
+    for p = 1, size, 8 do
+        local b1, b2, b3, b4, b5, b6, b7, b8 = byte(text, p + 3, p + 10)
+        k = k * 256 + b1; K[p] = k; h = k % HASH; prev[p] = last[h]; last[h] = p; k = k % 16777216
+        k = k * 256 + b2; K[p + 1] = k; h = k % HASH; prev[p + 1] = last[h]; last[h] = p + 1; k = k % 16777216
+        k = k * 256 + b3; K[p + 2] = k; h = k % HASH; prev[p + 2] = last[h]; last[h] = p + 2; k = k % 16777216
+        k = k * 256 + b4; K[p + 3] = k; h = k % HASH; prev[p + 3] = last[h]; last[h] = p + 3; k = k % 16777216
+        k = k * 256 + b5; K[p + 4] = k; h = k % HASH; prev[p + 4] = last[h]; last[h] = p + 4; k = k % 16777216
+        k = k * 256 + b6; K[p + 5] = k; h = k % HASH; prev[p + 5] = last[h]; last[h] = p + 5; k = k % 16777216
+        k = k * 256 + b7; K[p + 6] = k; h = k % HASH; prev[p + 6] = last[h]; last[h] = p + 6; k = k % 16777216
+        k = k * 256 + b8; K[p + 7] = k; h = k % HASH; prev[p + 7] = last[h]; last[h] = p + 7; k = k % 16777216
+        if p % 512 == 1 then yield() end
+    end
+    -- (a comparison can read past the end: the search cuts the length there)
+    for p = size + 1, size + 280 do K[p] = 0 end
+    return K, prev
+end
+
+-- The symbols of the data: lens[i] and dists[i], and their count. A distance above 0 is a match; -1
+-- to -4 is a match at the last distance 1 to 4; 0 is one byte (a literal or a short rep).
+local function parseFast(K, prev, size, depth, nice, yield)
+    local lens, dists, n = {}, {}, 0
+    local r0, r1, r2, r3 = 1, 1, 1, 1
+
+    -- The matches at pos: the length and the index (0 to 3) of the best one at the last 4 distances
+    -- (length 0: none of 2 or more), the length and the distance of the best other one (0: none).
+    local function search(pos)
+        local K = K
+        local w = K[pos]
+        local room = size + 1 - pos
+        local repLen, repIndex = 0, 0
+        local r = r0
+        for i = 0, 3 do
+            if i == 1 then r = r1 elseif i == 2 then r = r2 elseif i == 3 then r = r3 end
+            local q = pos - r
+            local x = K[q]
+            if x == w then
+                local len = 4
+                local y, z = K[q + 4], K[pos + 4]
+                while y == z and len < 268 do
+                    len = len + 4
+                    y, z = K[q + len], K[pos + len]
+                end
+                -- (0 to 3 more bytes)
+                if floor(y / 16777216) == floor(z / 16777216) then
+                    if floor(y / 65536) ~= floor(z / 65536) then len = len + 1
+                    elseif floor(y / 256) ~= floor(z / 256) then len = len + 2
+                    else len = len + 3 end
+                end
+                if len > repLen then repLen, repIndex = len, i end
+            elseif x and repLen < 3 then
+                local e = x - w
+                if e < 65536 and e > -65536 then
+                    if floor(x / 256) == floor(w / 256) then repLen, repIndex = 3, i
+                    elseif repLen < 2 and floor(x / 65536) == floor(w / 65536) then repLen, repIndex = 2, i end
+                end
+            end
+        end
+        if repLen > room then repLen = room end
+        if repLen >= nice then return repLen, repIndex, 0, 0 end
+
+        local prev = prev
+        local best, dist = 3, 0
+        local cand = prev[pos]
+        local tail = w -- (the last 4 of the best + 1 bytes from pos)
+        for _ = 1, depth do
+            if cand == 0 then break end
+            if K[cand + best - 3] == tail and K[cand] == w then
+                local len = 4
+                local y, z = K[cand + 4], K[pos + 4]
+                while y == z and len < 268 do
+                    len = len + 4
+                    y, z = K[cand + len], K[pos + len]
+                end
+                if floor(y / 16777216) == floor(z / 16777216) then
+                    if floor(y / 65536) ~= floor(z / 65536) then len = len + 1
+                    elseif floor(y / 256) ~= floor(z / 256) then len = len + 2
+                    else len = len + 3 end
+                end
+                if len > best then
+                    best, dist = len, pos - cand
+                    if len >= nice then break end
+                    tail = K[pos + len - 3]
+                end
+            end
+            cand = prev[cand]
+        end
+        if best > room then best = room end
+        -- (4 bytes from far away cost about as much as 4 literals)
+        if dist == 0 or best < 4 or (best == 4 and dist > 1024) then best = 0 end
+        return repLen, repIndex, best, dist
+    end
+
+    if size == 0 then return lens, dists, 0 end
+    n = 1
+    lens[1], dists[1] = 1, 0
+    local pos = 2
+    local repLen, repIndex, len, dist
+    if size > 1 then repLen, repIndex, len, dist = search(2) end
+    while pos <= size do
+        local useRep = repLen >= 2 and (repLen + 1 >= len or (repLen + 2 >= len and dist >= 512)
+            or (repLen + 3 >= len and dist >= 32768))
+        local take = useRep and repLen or len
+        local repLen2, repIndex2, len2, dist2
+        if take >= 2 and take < nice and pos < size then
+            -- (a better match one byte on: this byte alone first)
+            repLen2, repIndex2, len2, dist2 = search(pos + 1)
+            if useRep then
+                if len2 > take + 1 then take = 0 end
+            elseif len2 > take or (len2 == take and dist2 < dist / 128) or (repLen2 > 2 and repLen2 + 1 >= take) then
+                take = 0
+            end
+        end
+        n = n + 1
+        if take < 2 then
+            lens[n], dists[n] = 1, 0
+            pos = pos + 1
+            if not repLen2 and pos <= size then repLen2, repIndex2, len2, dist2 = search(pos) end
+            repLen, repIndex, len, dist = repLen2, repIndex2, len2, dist2
+        else
+            lens[n] = take
+            if useRep then
+                dists[n] = -1 - repIndex
+                if repIndex == 1 then r0, r1 = r1, r0
+                elseif repIndex == 2 then r0, r1, r2 = r2, r0, r1
+                elseif repIndex == 3 then r0, r1, r2, r3 = r3, r0, r1, r2 end
+            else
+                dists[n] = dist
+                r0, r1, r2, r3 = dist, r0, r1, r2
+            end
+            pos = pos + take
+            if pos <= size then repLen, repIndex, len, dist = search(pos) end
+        end
+        if n % 16 == 0 then yield() end
+    end
+    return lens, dists, n
+end
+
+-- The places of the probabilities in one table (from 1). The tables of a state have 12 places.
+local AT_MATCH, AT_REP, AT_G0, AT_G1, AT_G2, AT_LONG = 1, 13, 25, 37, 49, 61
+local AT_SLOT, AT_POS, AT_ALIGN, AT_LEN, AT_REPLEN, AT_LIT = 73, 329, 457, 473, 985, 1497
+local DIRECT = 1000000 -- (above each place: AT_LIT + 0x300 * 2^8)
+
+-- The bytes of the stream of the symbols (a table), and their count.
+local function codeFast(K, lens, dists, n, lc, yield)
+    local UP, DOWN, SLOT = UP, DOWN, SLOT
+    local P = zeros(AT_LIT + 0x300 * 2 ^ lc, 1024, yield)
+    local out, nOut = { 0 }, 1 -- (the first byte of each LZMA stream is 0)
+    local range, low = 4294967295, 0
+    local prevDiv = 2 ^ (8 - lc) * 16777216 -- (K / prevDiv: the high lc bits of its first byte)
+    local state = 0
+    local r0, r1, r2, r3 = 1, 1, 1, 1
+    local pos = 1
+    -- The bits of one symbol: i is a bit 1 and -i a bit 0 with the probability P[i]; DIRECT is a bit 1
+    -- and 0 a bit 0 with no probability.
+    local bits = {}
+    for k = 1, n do
+        local len, d = lens[k], dists[k]
+        local q -- the count of bits
+        if d == 0 then
+            local x = K[pos]
+            local s = (x - x % 16777216) / 16777216 -- the byte
+            local y = pos > 1 and K[pos - r0] or 0
+            y = (y - y % 16777216) / 16777216 -- the byte at the last distance
+            if y == s and pos > 1 then
+                -- a short rep
+                bits[1], bits[2], bits[3], bits[4] = AT_MATCH + state, AT_REP + state, -AT_G0 - state, -AT_LONG - state
+                q = 4
+                state = state < 7 and 9 or 11
+            else
+                bits[1] = -AT_MATCH - state
+                q = 1
+                local i = AT_LIT
+                if pos > 1 then
+                    local before = K[pos - 1]
+                    i = AT_LIT + 0x300 * ((before - before % prevDiv) / prevDiv)
+                end
+                local m, w = 1, 128
+                if state >= 7 then
+                    -- (with the byte at the last distance, up to the first bit that is not the same)
+                    repeat
+                        q = q + 1
+                        local same
+                        if y >= w then
+                            y = y - w
+                            same = s >= w
+                            if same then
+                                s = s - w
+                                bits[q] = i + 512 + m
+                                m = m + m + 1
+                            else
+                                bits[q] = -i - 512 - m
+                                m = m + m
+                            end
+                        else
+                            same = s < w
+                            if same then
+                                bits[q] = -i - 256 - m
+                                m = m + m
+                            else
+                                s = s - w
+                                bits[q] = i + 256 + m
+                                m = m + m + 1
+                            end
+                        end
+                        w = w / 2
+                    until not same or w < 1
+                end
+                while w >= 1 do
+                    q = q + 1
+                    if s >= w then
+                        s = s - w
+                        bits[q] = i + m
+                        m = m + m + 1
+                    else
+                        bits[q] = -i - m
+                        m = m + m
+                    end
+                    w = w / 2
+                end
+                state = state < 4 and 0 or state < 10 and state - 3 or state - 6
+            end
+        else
+            bits[1] = AT_MATCH + state
+            local base
+            if d < 0 then
+                bits[2] = AT_REP + state
+                if d == -1 then
+                    bits[3], bits[4], q = -AT_G0 - state, AT_LONG + state, 4
+                else
+                    bits[3] = AT_G0 + state
+                    if d == -2 then
+                        bits[4], q = -AT_G1 - state, 4
+                        r0, r1 = r1, r0
+                    elseif d == -3 then
+                        bits[4], bits[5], q = AT_G1 + state, -AT_G2 - state, 5
+                        r0, r1, r2 = r2, r0, r1
+                    else
+                        bits[4], bits[5], q = AT_G1 + state, AT_G2 + state, 5
+                        r0, r1, r2, r3 = r3, r0, r1, r2
+                    end
+                end
+                base = AT_REPLEN
+                state = state < 7 and 8 or 11
+            else
+                bits[2], q = -AT_REP - state, 2
+                base = AT_LEN
+                state = state < 7 and 7 or 10
+            end
+            -- the length: choice, choice2; then a tree of 3, 3 or 8 bits
+            local s = len - 2
+            local i, w
+            if s < 8 then
+                q = q + 1
+                bits[q] = -base
+                i, w = base + 8, 4
+            elseif s < 16 then
+                bits[q + 1], bits[q + 2], q = base, -base - 1, q + 2
+                s, i, w = s - 8, base + 16, 4
+            else
+                bits[q + 1], bits[q + 2], q = base, base + 1, q + 2
+                s, i, w = s - 16, base + 256, 128
+            end
+            local m = 1
+            repeat
+                q = q + 1
+                if s >= w then
+                    s = s - w
+                    bits[q] = i + m
+                    m = m + m + 1
+                else
+                    bits[q] = -i - m
+                    m = m + m
+                end
+                w = w / 2
+            until w < 1
+            if d > 0 then
+                r0, r1, r2, r3 = d, r0, r1, r2
+                d = d - 1
+                local slot
+                if d < 16384 then slot = SLOT[d]
+                elseif d < 1048576 then slot = SLOT[floor(d / 64)] + 12
+                elseif d < 67108864 then slot = SLOT[floor(d / 4096)] + 24
+                else slot = SLOT[floor(d / 262144)] + 36 end
+                s = slot
+                i = AT_SLOT + (len < 6 and len - 2 or 3) * 64
+                m, w = 1, 32
+                repeat
+                    q = q + 1
+                    if s >= w then
+                        s = s - w
+                        bits[q] = i + m
+                        m = m + m + 1
+                    else
+                        bits[q] = -i - m
+                        m = m + m
+                    end
+                    w = w / 2
+                until w < 1
+                if slot >= 4 then
+                    local odd = slot % 2
+                    local count = (slot - odd) / 2 - 1
+                    w = 2 ^ count
+                    i = (2 + odd) * w
+                    s = d - i
+                    if d < 128 then
+                        i = AT_POS + i
+                    else
+                        -- (the high bits with no probability, the low 4 with the align tree)
+                        i, count = AT_ALIGN, 4
+                        w = w / 2
+                        while w >= 16 do
+                            q = q + 1
+                            if s >= w then
+                                s = s - w
+                                bits[q] = DIRECT
+                            else
+                                bits[q] = 0
+                            end
+                            w = w / 2
+                        end
+                    end
+                    m = 1
+                    for _ = 1, count do
+                        q = q + 1
+                        if s % 2 == 1 then
+                            s = (s - 1) / 2
+                            bits[q] = i + m
+                            m = m + m + 1
+                        else
+                            s = s / 2
+                            bits[q] = -i - m
+                            m = m + m
+                        end
+                    end
+                end
+            end
+        end
+        pos = pos + len
+        -- the range coder
+        for j = 1, q do
+            local i = bits[j]
+            if i < 0 then
+                i = -i
+                local v = P[i]
+                range = (range - range % 2048) / 2048 * v
+                P[i] = UP[v]
+            elseif i > 0 and i < DIRECT then
+                local v = P[i]
+                local bound = (range - range % 2048) / 2048 * v
+                low = low + bound
+                range = range - bound
+                P[i] = DOWN[v]
+            else
+                range = (range - range % 2) / 2
+                if i > 0 then low = low + range end
+            end
+            if range < 16777216 then
+                range = range * 256
+                if low >= 4294967296 then
+                    low = low - 4294967296
+                    local c = nOut
+                    while out[c] == 255 do
+                        out[c] = 0
+                        c = c - 1
+                    end
+                    out[c] = out[c] + 1
+                end
+                local rest = low % 16777216
+                nOut = nOut + 1
+                out[nOut] = (low - rest) / 16777216
+                low = rest * 256
+            end
+        end
+        if k % 32 == 0 then yield() end
+    end
+    -- the end: the 4 bytes of low
+    if low >= 4294967296 then
+        low = low - 4294967296
+        local c = nOut
+        while out[c] == 255 do
+            out[c] = 0
+            c = c - 1
+        end
+        out[c] = out[c] + 1
+    end
+    for _ = 1, 4 do
+        local rest = low % 16777216
+        nOut = nOut + 1
+        out[nOut] = (low - rest) / 16777216
+        low = rest * 256
+    end
+    return out, nOut
+end
+
+function Lzma.encodeFast(data, props, yield)
+    props = props or {}
+    local lc, depth, nice = props.lc or 3, props.depth or 32, props.nice or 128
+    if lc < 0 or lc > 8 or (props.lp or 0) ~= 0 or (props.pb or 0) ~= 0 then error("bad properties", 0) end
+    if depth < 1 or nice < 8 or nice > 256 then error("bad properties", 0) end
+    yield = yield or function() end
+    if not UP then makeFastTables() end
+    local size = #data
+    local K, prev = {}, {}
+    if size > 0 then K, prev = wordsOf(data, yield) end
+    local lens, dists, n = parseFast(K, prev, size, depth, nice, yield)
+    local out, nOut = codeFast(K, lens, dists, n, lc, yield)
     local parts = {}
     for k = 1, nOut, 4096 do
         parts[#parts + 1] = char(unpack(out, k, math.min(nOut, k + 4095)))
